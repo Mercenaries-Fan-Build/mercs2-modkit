@@ -3,7 +3,7 @@
 //!
 //! # Why modkit owns this
 //!
-//! The toolset ships 11 executables across 6 platform triples as *bare* release
+//! The toolset ships its executables ([`TOOLS`]) per platform as *bare* release
 //! assets. None of them knows its own version and none can update itself, so a
 //! user who downloaded `wad_simulator` once stays on that build forever — which
 //! is exactly what the old [`super::validator`] cache did (`if dest.exists() {
@@ -18,7 +18,7 @@
 //! ```text
 //! <cache>/mercs2-modkit/toolset/
 //!     installed.json      { "tag": "v0.9.3", "tools": { "wad_simulator": "wad_simulator" } }
-//!     v0.9.3/             wad_simulator  model_forge  mercs2_workshop  workshop_data/  …
+//!     v0.9.3/             wad_simulator  mercs2_workshop  workshop_data/  …
 //! ```
 //!
 //! Binaries are stored under their PLAIN names, not the platform-suffixed asset
@@ -210,20 +210,9 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "wad_builder",
         label: "WAD Builder",
-        blurb: "Builds engine WADs from raw or edited assets.",
+        blurb: "Edits, merges and rebuilds patch WADs one block at a time.",
         windowed: false,
-        driven_by_modkit: true,
-        sixty_four_bit_only: false,
-        companion: None,
-        experimental: false,
-        requires_game_dir: false,
-    },
-    Tool {
-        name: "model_forge",
-        label: "Model Forge",
-        blurb: "Turns meshes into the model blobs the engine loads.",
-        windowed: false,
-        driven_by_modkit: true,
+        driven_by_modkit: false,
         sixty_four_bit_only: false,
         companion: None,
         experimental: false,
@@ -232,7 +221,8 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "mercs2_smuggler",
         label: "Smuggler",
-        blurb: "Moves assets between WADs, preserving their ASET rows.",
+        blurb: "Builds a patch WAD that overrides game assets by hash, and dumps \
+                a model's container.",
         windowed: false,
         driven_by_modkit: false,
         sixty_four_bit_only: false,
@@ -243,9 +233,9 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "inject_parts",
         label: "Inject Parts",
-        blurb: "Injects skinned part meshes into an existing model.",
+        blurb: "Fits a mesh of several rigid parts into a game vehicle's model.",
         windowed: false,
-        driven_by_modkit: true,
+        driven_by_modkit: false,
         sixty_four_bit_only: false,
         companion: None,
         experimental: false,
@@ -254,9 +244,9 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "inject_static",
         label: "Inject Static",
-        blurb: "Injects static (unskinned) geometry into an existing model.",
+        blurb: "Fits one rigid mesh into a game model.",
         windowed: false,
-        driven_by_modkit: true,
+        driven_by_modkit: false,
         sixty_four_bit_only: false,
         companion: None,
         experimental: false,
@@ -741,7 +731,7 @@ fn clear_dir(dir: &Path) -> Result<(), String> {
 /// up to that same release along with them.
 ///
 /// The union is deliberate. The toolset is published as one release, so a
-/// directory holding `wad_simulator` from v0.9.3 next to `model_forge` from
+/// directory holding `wad_simulator` from v0.9.3 next to `qm` from
 /// v0.10.0 is a configuration nobody tested and nobody asked for. Adding a tool
 /// therefore also updates the rest, and the installed set is always internally
 /// consistent at a single tag — which is what "keep only the most up-to-date
@@ -1686,7 +1676,7 @@ mod tests {
         for name in ["mercs2_workshop", "mercs2_game"] {
             assert!(tool(name).expect(name).sixty_four_bit_only, "{name}");
         }
-        for name in ["wad_simulator", "model_forge", "inject_parts"] {
+        for name in ["wad_simulator", "wad_builder", "inject_parts"] {
             assert!(!tool(name).expect(name).sixty_four_bit_only, "{name}");
         }
     }
@@ -1823,7 +1813,7 @@ mod tests {
         assert!(TOOLS.iter().all(|t| !t.requires_game_dir || t.windowed));
     }
 
-    /// Exactly two tools open a window; the other nine are CLIs. Grouping the
+    /// Exactly two tools open a window; the others are CLIs. Grouping the
     /// page by "modkit drives it" instead put Smuggler, Byteswap, Load Probe and
     /// SecuROM Unwrap under "applications", which they are not.
     #[test]
@@ -1841,6 +1831,46 @@ mod tests {
         assert!(clis().any(|t| !t.driven_by_modkit), "e.g. loadprobe");
         // Nothing windowed is driven by modkit — you launch those yourself.
         assert!(TOOLS.iter().filter(|t| t.windowed).all(|t| !t.driven_by_modkit));
+    }
+
+    /// The page's "used by modkit" badge is on exactly the tools the code asks
+    /// [`ensure_tool`] for. Every call in `src` names its tool as a literal, so a call that
+    /// does not is an error here rather than one this test cannot see.
+    #[test]
+    fn the_used_by_modkit_badge_matches_the_tools_the_code_runs() {
+        // Split so that this file's own copy of the needle is not a call.
+        let call = concat!("ensure_", "tool(");
+        let mut run = std::collections::BTreeSet::new();
+        let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (at, _) in text.match_indices(call) {
+                    if text[..at].ends_with("fn ") {
+                        continue;
+                    }
+                    let args = &text[at + call.len()..];
+                    let name = args
+                        .split_once(',')
+                        .and_then(|(_, rest)| rest.trim_start().strip_prefix('"'))
+                        .and_then(|rest| rest.split_once('"'))
+                        .unwrap_or_else(|| panic!("{}: a call without a literal tool name", path.display()));
+                    run.insert(name.0.to_string());
+                }
+            }
+        }
+        assert!(!run.is_empty(), "no call was found");
+        let badged: std::collections::BTreeSet<String> =
+            TOOLS.iter().filter(|t| t.driven_by_modkit).map(|t| t.name.to_string()).collect();
+        assert_eq!(badged, run);
     }
 
     #[test]
