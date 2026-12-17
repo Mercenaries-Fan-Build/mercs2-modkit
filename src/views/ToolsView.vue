@@ -3,7 +3,7 @@
  * Workshop Tools — the toolset published by the mercs2-wad-simulator release,
  * installed and kept current by modkit.
  *
- * These 11 binaries had no update path of their own: they ship as bare release
+ * These binaries had no update path of their own: they ship as bare release
  * assets, none of them knows its own version, and none can replace itself. This
  * page is that update path. The whole toolset comes from a single release, so it
  * has ONE version — hence one banner at the top rather than a version per row.
@@ -64,7 +64,7 @@ const hasAny = computed(() => installed.value.length > 0);
 const busy = computed(() => toolsetProgress.value !== null);
 
 /**
- * The two windowed programs, then the nine command-line tools. Grouping by
+ * The two windowed programs, then the command-line tools. Grouping by
  * "does modkit drive it" would put Smuggler, Byteswap, Load Probe and SecuROM
  * Unwrap under applications, which they are not — that stays a per-row badge.
  *
