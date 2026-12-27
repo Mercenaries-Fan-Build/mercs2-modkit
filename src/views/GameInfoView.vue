@@ -9,6 +9,7 @@ import type { ComponentRemoval, PmcBbChoice, PmcBbVariant } from "../types";
 import CrackPanel from "../components/CrackPanel.vue";
 import ExeUpdatePanel from "../components/ExeUpdatePanel.vue";
 import RuntimePanel from "../components/RuntimePanel.vue";
+import TrashPanel from "../components/TrashPanel.vue";
 import ErrorBanner from "../components/ErrorBanner.vue";
 
 const store = useProjectStore();
@@ -871,5 +872,8 @@ async function normalizeRegion() {
         </div>
       </section>
     </template>
+
+    <!-- Outside the game-folder gate: the trash is Modkit's, not the game's. -->
+    <TrashPanel class="mt-4" />
   </div>
 </template>
