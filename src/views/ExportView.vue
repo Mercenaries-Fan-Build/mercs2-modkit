@@ -575,7 +575,7 @@ function outcomeText(o: GroupOutcome): string {
             v-if="placement.removed.length"
             class="rounded-lg border border-zinc-700 bg-zinc-900/60 px-3 py-2 text-zinc-400"
           >
-            Removed from a previous install (recoverable from the trash):
+            Removed from a previous install:
             <span class="font-mono">{{ placement.removed.join(", ") }}</span>
           </p>
           <p
