@@ -594,8 +594,9 @@ export interface DisplacedFile {
 
 /** What the loose-file half of a deploy (or an uninstall) did. */
 export interface PlacementOutcome {
+  /** This build's files in the game folder, including those already there from the last deploy. */
   placed: PlacedFile[];
-  /** Moved to the recoverable trash. */
+  /** Files a previous deploy placed, deleted from the game folder. */
   removed: string[];
   /** Left alone: the bytes no longer match what modkit wrote, so somebody replaced them by hand. */
   skipped: string[];
@@ -634,6 +635,8 @@ export interface DeployWadResult {
   backed_up: WadBackup | null;
   files: PlacementOutcome;
   data_files: DataFileOutcome;
+  /** Why older patch backups could not be deleted. The deploy itself succeeded. */
+  prune_error: string | null;
 }
 
 /** What a deploy or an uninstall did to the game data files. */
@@ -1004,6 +1007,22 @@ export interface DeployResult {
   target_dir: string;
   deployed: string[];
   backed_up: string[];
+}
+
+/** What Modkit's trash holds. */
+export interface TrashUsage {
+  dir: string;
+  /** Files and folders directly in the trash: one per removal. */
+  items: number;
+  bytes: number;
+}
+
+/** What emptying the trash did. */
+export interface EmptyTrashResult {
+  deleted: number;
+  freed_bytes: number;
+  /** `name: why` for each item that could not be deleted. */
+  failed: string[];
 }
 
 export interface TrashResult {
