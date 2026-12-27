@@ -1,6 +1,7 @@
 //! Taking a file out of the way without destroying it.
 //!
-//! Nothing modkit removes is hard-deleted by default. That policy was implemented
+//! What the player or another program put there is not hard-deleted by default. (Modkit's own
+//! unmodified placed copies are: see [`crate::commands::deploy_wad`].) That policy was implemented
 //! three times — in [`crate::commands::deploy`], [`crate::commands::deploy_wad`]
 //! and [`crate::commands::language`] — each with its own naming scheme and its own
 //! copy of the one part that is easy to get wrong: `rename` fails across volumes,
