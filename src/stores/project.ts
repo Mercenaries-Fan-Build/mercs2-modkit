@@ -20,6 +20,7 @@ import type {
   DeployedAsi,
   DeployResult,
   DeployWadResult,
+  EmptyTrashResult,
   DeployedWadRecord,
   Origin,
   ExeIdentity,
@@ -68,6 +69,7 @@ import type {
   BackupResult,
   RestoreResult,
   TrashResult,
+  TrashUsage,
   ValidationResult,
   WadBackup,
   WardrobeModel,
@@ -1056,6 +1058,21 @@ export const useProjectStore = defineStore("project", {
       return res;
     },
 
+    /** How much Modkit's trash holds. */
+    async trashUsage(): Promise<TrashUsage> {
+      return await invoke<TrashUsage>("trash_usage");
+    },
+
+    /** Permanently delete everything in Modkit's trash. */
+    async emptyTrash(): Promise<EmptyTrashResult> {
+      this.busy = true;
+      try {
+        return await invoke<EmptyTrashResult>("empty_trash");
+      } finally {
+        this.busy = false;
+      }
+    },
+
     /** Force-remove a single detected deployed plugin from the game folder. */
     async trashDeployedAsi(info: DeployedAsi, permanent = false) {
       this.error = null;
@@ -2000,6 +2017,7 @@ export const useProjectStore = defineStore("project", {
         // Remember what we just deployed, so a later change to the load order reads as pending.
         this.deployedSignature = this.loadOrderSignature;
         localStorage.setItem(DEPLOYED_SIG_KEY, this.deployedSignature);
+        this.reportPruneError(res);
         return res;
       } catch (e) {
         this.error = String(e);
@@ -2136,6 +2154,13 @@ export const useProjectStore = defineStore("project", {
           conflicts: [],
         };
         return { ok: false, reason: "error" };
+      }
+    },
+
+    /** Say so when a deploy or restore landed but older patch backups could not be deleted. */
+    reportPruneError(res: DeployWadResult) {
+      if (res.prune_error) {
+        this.error = `Your game folder was updated, but older patch backups could not be deleted:\n${res.prune_error}`;
       }
     },
 
@@ -2475,6 +2500,7 @@ export const useProjectStore = defineStore("project", {
         // builds. Drop the signature so staged entries read as pending until re-applied.
         this.deployedSignature = null;
         localStorage.removeItem(DEPLOYED_SIG_KEY);
+        this.reportPruneError(res);
         return res;
       } catch (e) {
         this.error = String(e);
