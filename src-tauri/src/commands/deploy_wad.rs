@@ -6,8 +6,9 @@
 //! object. None of that matters much if the previous WAD is one click away — but it
 //! matters enormously if we overwrote it with no copy.
 //!
-//! So: every deploy snapshots the WAD it is about to replace into the app's trash dir, and
-//! `restore_patch_wad` puts it back. Nothing here ever hard-deletes.
+//! So: every deploy snapshots the WAD it is about to replace into `deployed/wad-backups/`, and
+//! `restore_patch_wad` puts it back. The [`KEPT_WAD_BACKUPS`] most recently displaced snapshots
+//! are kept; older ones are deleted once a deploy or a restore has finished.
 //!
 //! Everything is verified by **sha256**, never by size or mtime.
 //!
@@ -38,9 +39,15 @@
 //! deploy with no undo record is the same class of defect as a deploy that does nothing, pointing
 //! the other way.
 //!
-//! On the file half, a displaced foreign file is moved to `<name>.bak` beside it and recorded with the placement that displaced it, removal moves modkit's
-//! file to the recoverable trash, and the displaced file is then moved back. A `<name>.bak` already
+//! On the file half, a displaced foreign file is moved to `<name>.bak` beside it and recorded with the placement that displaced it, removal deletes modkit's
+//! file, and the displaced file is then moved back. A `<name>.bak` already
 //! in the way is moved to the recoverable trash first, so it never stops a deploy.
+//!
+//! Removal deletes rather than trashes because it only ever touches a file whose sha256 is still
+//! the one modkit wrote: a copy of something the Shipment or the game folder holds. Trashing them
+//! kept a full copy of every placed file per deploy, gigabytes each time for a Shipment that places
+//! a whole WAD. For the same reason a deploy leaves a placed file where it is when the new build
+//! places the same bytes at the same path.
 //!
 //! A `.bak` that is gone cannot be moved back, and every deploy and uninstall would stop on it, so
 //! both refuse up front, before anything moves, while one is listed ([`lost_displaced_backups`]).
@@ -59,6 +66,7 @@
 //! each. Deploy places them over the banked originals and uninstall restores the originals; the
 //! checks and the ledger are in [`super::data_files`]. Both run before the WAD is touched.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -69,6 +77,9 @@ use crate::commands::paths::{deployed_dir, trash_dir};
 use crate::commands::placement::{self, StagedFile, StreamCopy};
 
 const PATCH_NAME: &str = "vz-patch.wad";
+
+/// How many snapshots of displaced patch WADs are kept.
+const KEPT_WAD_BACKUPS: usize = 5;
 
 /// Folders the ASI loader scans. Same set [`super::deploy`] validates against — the loader globs
 /// `*.asi` in the game root and in these three subfolders, and nowhere else.
@@ -128,9 +139,9 @@ pub struct LostBackup {
 /// What the file half of a deploy (or an uninstall) did.
 #[derive(Debug, Default, Serialize)]
 pub struct PlacementOutcome {
-    /// Files installed into the game folder.
+    /// This build's files in the game folder, including those already there from the last deploy.
     pub placed: Vec<PlacedFile>,
-    /// Files removed from the game folder (moved to the recoverable trash).
+    /// Files a previous deploy placed, deleted from the game folder.
     pub removed: Vec<String>,
     /// Recorded files left alone because their bytes no longer match what modkit wrote — somebody
     /// replaced them by hand, so removing them would destroy work modkit did not do.
@@ -158,6 +169,8 @@ pub struct DeployWadResult {
     pub files: PlacementOutcome,
     /// The game data files placed or restored.
     pub data_files: DataFileOutcome,
+    /// Why older patch backups could not be deleted. The deploy itself succeeded.
+    pub prune_error: Option<String>,
 }
 
 /// A durable record of the `vz-patch.wad` modkit currently has installed.
@@ -196,6 +209,9 @@ fn snapshot_name(hash: &str) -> String {
 /// hash matches, so an interrupted copy never sits under a snapshot's name. A snapshot already
 /// under that name is kept when its bytes match, and otherwise moved to the trash (`trash_into`,
 /// the app trash when `None`) and taken again.
+///
+/// The snapshot's mtime is set to now either way: it records when the WAD was last displaced, which
+/// is what [`snapshots_newest_first`] orders by. A copy would otherwise keep the source's.
 fn snapshot_wad(dest: &Path, dir: &Path, trash_into: Option<&Path>) -> Result<WadBackup, String> {
     let hash = sha256_of(dest)?;
     let file = snapshot_name(&hash);
@@ -216,8 +232,54 @@ fn snapshot_wad(dest: &Path, dir: &Path, trash_into: Option<&Path>) -> Result<Wa
         }
         std::fs::rename(&part, &snap).map_err(|e| format!("Failed to back up the existing WAD: {e}"))?;
     }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&snap)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+        .map_err(|e| format!("Failed to date the backup {}: {e}", snap.display()))?;
     let byte_size = std::fs::metadata(&snap).map_err(|e| format!("stat backup: {e}"))?.len();
     Ok(WadBackup { file, path: snap.to_string_lossy().to_string(), byte_size, sha256: hash })
+}
+
+/// Every snapshot in `dir`, most recently displaced first.
+fn snapshots_newest_first(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| format!("read dir entry: {e}"))?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("wad") {
+            continue;
+        }
+        let displaced_at = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        found.push((displaced_at, path));
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    Ok(found.into_iter().map(|(_, path)| path).collect())
+}
+
+/// Delete every snapshot in `dir` but the `keep` most recently displaced. Called after a deploy or
+/// a restore has finished, so the snapshot being restored is never deleted before it is read.
+fn prune_snapshots(dir: &Path, keep: usize) -> Result<(), String> {
+    let mut failed = Vec::new();
+    for path in snapshots_newest_first(dir)?.into_iter().skip(keep) {
+        if let Err(e) = std::fs::remove_file(&path) {
+            failed.push(format!("{}: {e}", path.display()));
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("\n"))
+    }
+}
+
+/// [`prune_snapshots`] on the real backup directory, returning why it failed. A deploy that has
+/// already landed is not a failed deploy because an old backup could not be deleted.
+fn prune_backups() -> Option<String> {
+    backups_dir()
+        .and_then(|dir| prune_snapshots(&dir, KEPT_WAD_BACKUPS))
+        .err()
 }
 
 /// The snapshot `file` in `dir`, refused unless its bytes still match the hash in its name.
@@ -311,7 +373,7 @@ struct Ledger {
 }
 
 /// Where the loose-file bookkeeping lives: the ledger of what is installed, and the recoverable
-/// trash removed files are moved to.
+/// trash an old `<name>.bak` in the way is moved to.
 ///
 /// A struct rather than two free functions reading the app-data dir directly, so the install and
 /// uninstall logic can be exercised against a temp directory. This is deliberate: the code that
@@ -358,31 +420,26 @@ impl PlacementStore {
             .map_err(|e| format!("writing {}: {e}", self.ledger.display()))
     }
 
-    /// Move one file into the recoverable trash, timestamped so re-removing a name never clobbers
-    /// an earlier copy. Same treatment [`super::deploy::trash_paths`] gives a plugin — literally
-    /// the same code now, in [`crate::commands::managed::trash`].
-    fn trash(&self, src: &Path) -> Result<(), String> {
-        crate::commands::managed::trash::discard(src, Some(&self.trash)).map(|_| ())
-    }
-
-    /// Take the recorded files back out of the game folder, moving back every file a placement
-    /// displaced.
+    /// Delete the recorded files from the game folder, moving back every file a placement
+    /// displaced. `kept` are the recorded files staying where they are.
     ///
     /// A recorded file whose bytes no longer match what modkit wrote is **left alone** and reported
     /// as skipped. Somebody replaced it by hand — updating a plugin in place is a perfectly ordinary
     /// thing to do — and deleting it would destroy work modkit did not do. Its displaced file stays
     /// at `<name>.bak`, since the path it would go back to is occupied.
     ///
-    /// A displaced file that cannot be moved back is an error. The ledger is then rewritten to the
-    /// unhandled entries, the failing one first, so a retry resumes where this stopped.
+    /// A file that cannot be deleted, or a displaced file that cannot be moved back, is an error.
+    /// The ledger is then rewritten to `kept` and the unhandled entries, the failing one first, so a
+    /// retry resumes where this stopped.
     fn remove_placed(
         &self,
         files: &[PlacedFile],
+        kept: &[PlacedFile],
         outcome: &mut PlacementOutcome,
     ) -> Result<(), String> {
         for (i, file) in files.iter().enumerate() {
             if let Err(e) = self.remove_one(file, outcome) {
-                self.write(&files[i..])?;
+                self.write(&[kept, &files[i..]].concat())?;
                 return Err(e);
             }
         }
@@ -396,10 +453,12 @@ impl PlacementStore {
         }
         let path = Path::new(&file.abs_path);
         if path.is_file() {
-            if self.trash(path).is_err() {
-                outcome.skipped.push(file.relative.clone());
-                return Ok(());
-            }
+            std::fs::remove_file(path).map_err(|e| {
+                format!(
+                    "removing {}: {e} — is the game still running? It holds its files open.",
+                    file.relative
+                )
+            })?;
             outcome.removed.push(file.relative.clone());
         }
         if let Some(displaced) = &file.displaced {
@@ -639,11 +698,22 @@ fn place(
     Ok((got, displaced))
 }
 
+/// Whether `file` is on disk with exactly the bytes `want` maps its path to, so a deploy has nothing
+/// to do for it. The hash is taken only when the ledger already agrees with the build.
+fn already_placed(file: &PlacedFile, want: &HashMap<String, &str>) -> bool {
+    let path = Path::new(&file.abs_path);
+    want.get(&file.abs_path).is_some_and(|sha256| *sha256 == file.sha256)
+        && path.is_file()
+        && sha256_of(path).is_ok_and(|got| got == file.sha256)
+}
+
 /// Install the staged files and make the staged stream copies, replacing whatever modkit placed
 /// last time.
 ///
 /// Order matters: the previous deploy's files come out **first**, so a plugin dropped from the load
-/// order since the last build is genuinely gone rather than left behind loading into the game.
+/// order since the last build is genuinely gone rather than left behind loading into the game. A
+/// file this build places again, byte for byte, stays where it is, along with its displaced record;
+/// a stream copy already in place does not read its source.
 fn install_placements(
     store: &PlacementStore,
     staged: &[StagedFile],
@@ -653,21 +723,37 @@ fn install_placements(
 ) -> Result<PlacementOutcome, String> {
     let mut outcome = PlacementOutcome::default();
     let previous = store.read();
-    store.remove_placed(&previous, &mut outcome)?;
-    if !previous.is_empty() {
-        store.write(&[])?;
+    let want: HashMap<String, &str> = staged
+        .iter()
+        .map(|f| (destination_for(game_root, f, asi_target).0, f.sha256.as_str()))
+        .chain(copies.iter().map(|c| (game_path(game_root, &c.to), c.sha256.as_str())))
+        .map(|(dest, sha256)| (dest.to_string_lossy().to_string(), sha256))
+        .collect();
+    let (mut kept, stale): (Vec<PlacedFile>, Vec<PlacedFile>) =
+        previous.into_iter().partition(|f| already_placed(f, &want));
+    store.remove_placed(&stale, &kept, &mut outcome)?;
+    if !stale.is_empty() {
+        store.write(&kept)?;
     }
+    // The kept entry for `dest`, taken out of `kept` so the ledger names each file once.
+    let take_kept = |kept: &mut Vec<PlacedFile>, dest: &Path| {
+        let abs_path = dest.to_string_lossy();
+        kept.iter().position(|f| f.abs_path == abs_path).map(|i| kept.swap_remove(i))
+    };
 
     for file in staged {
         let (dest, relative) = destination_for(game_root, file, asi_target);
-        let (sha256, displaced) = place(
-            Path::new(&file.source),
-            &dest,
-            &relative,
-            &file.sha256,
-            &store.trash,
-            &mut outcome,
-        )?;
+        let (sha256, displaced) = match take_kept(&mut kept, &dest) {
+            Some(there) => (there.sha256, there.displaced),
+            None => place(
+                Path::new(&file.source),
+                &dest,
+                &relative,
+                &file.sha256,
+                &store.trash,
+                &mut outcome,
+            )?,
+        };
         outcome.placed.push(PlacedFile {
             abs_path: dest.to_string_lossy().to_string(),
             relative,
@@ -676,10 +762,21 @@ fn install_placements(
             display: file.display.clone(),
             displaced,
         });
-        store.write(&outcome.placed)?;
+        store.write(&[outcome.placed.as_slice(), &kept].concat())?;
     }
 
     for copy in copies {
+        let dest = game_path(game_root, &copy.to);
+        if let Some(there) = take_kept(&mut kept, &dest) {
+            outcome.placed.push(PlacedFile {
+                relative: copy.to.clone(),
+                shipment: copy.shipment.clone(),
+                display: None,
+                ..there
+            });
+            store.write(&[outcome.placed.as_slice(), &kept].concat())?;
+            continue;
+        }
         let source = game_path(game_root, &copy.from);
         if !source.is_file() {
             return Err(format!(
@@ -695,7 +792,6 @@ fn install_placements(
                 copy.from, copy.to, copy.shipment, copy.from, copy.sha256
             ));
         }
-        let dest = game_path(game_root, &copy.to);
         let (sha256, displaced) =
             place(&source, &dest, &copy.to, &copy.sha256, &store.trash, &mut outcome)?;
         outcome.placed.push(PlacedFile {
@@ -706,7 +802,7 @@ fn install_placements(
             display: None,
             displaced,
         });
-        store.write(&outcome.placed)?;
+        store.write(&[outcome.placed.as_slice(), &kept].concat())?;
     }
 
     store.write(&outcome.placed)?;
@@ -737,7 +833,7 @@ fn uninstall_placements(store: &PlacementStore) -> Result<PlacementOutcome, Stri
     if previous.is_empty() {
         return Ok(outcome);
     }
-    store.remove_placed(&previous, &mut outcome)?;
+    store.remove_placed(&previous, &[], &mut outcome)?;
     store.write(&[])?;
     Ok(outcome)
 }
@@ -851,6 +947,7 @@ pub fn deploy_patch_wad(args: DeployWadArgs) -> Result<DeployWadResult, String> 
             backed_up: None,
             files,
             data_files,
+            prune_error: None,
         });
     }
     if !src.is_file() {
@@ -923,21 +1020,16 @@ pub fn deploy_patch_wad(args: DeployWadArgs) -> Result<DeployWadResult, String> 
         backed_up,
         files,
         data_files,
+        prune_error: prune_backups(),
     })
 }
 
 /// List restorable snapshots of previously-installed patch WADs, newest first.
 #[tauri::command(async)]
 pub fn list_patch_wad_backups() -> Result<Vec<WadBackup>, String> {
-    let dir = backups_dir()?;
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("wad") {
-            continue;
-        }
-        let meta = entry.metadata().map_err(|e| format!("stat: {e}"))?;
+    for path in snapshots_newest_first(&backups_dir()?)? {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("stat: {e}"))?;
         out.push(WadBackup {
             file: path
                 .file_name()
@@ -949,8 +1041,6 @@ pub fn list_patch_wad_backups() -> Result<Vec<WadBackup>, String> {
             sha256: sha256_of(&path)?,
         });
     }
-    // Newest first.
-    out.sort_by(|a, b| b.file.cmp(&a.file));
     Ok(out)
 }
 
@@ -1010,6 +1100,7 @@ pub fn restore_patch_wad(args: RestoreWadArgs) -> Result<DeployWadResult, String
                 backed_up,
                 files: PlacementOutcome::default(),
                 data_files: DataFileOutcome::default(),
+                prune_error: prune_backups(),
             })
         }
         // No file: uninstall the patch entirely. Stock game.
@@ -1033,6 +1124,7 @@ pub fn restore_patch_wad(args: RestoreWadArgs) -> Result<DeployWadResult, String
                 backed_up,
                 files: uninstall_placements(&PlacementStore::app()?)?,
                 data_files,
+                prune_error: prune_backups(),
             })
         }
     }
@@ -1075,6 +1167,30 @@ mod tests {
         let e = verified_snapshot(tmp.path(), &snap.file).unwrap_err();
         assert!(e.contains("damaged"), "{e}");
         assert!(verified_snapshot(tmp.path(), "vz-patch.0000000000000000.wad").is_err());
+    }
+
+    /// The most recently displaced snapshots survive a prune, and displacing an old WAD again makes
+    /// it recent.
+    #[test]
+    fn pruning_keeps_the_most_recently_displaced_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("wad-backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wad = tmp.path().join("vz-patch.wad");
+        let displace = |body: &str, age_secs: u64| {
+            std::fs::write(&wad, body).unwrap();
+            let snap = snapshot_wad(&wad, &dir, None).unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options().write(true).open(&snap.path).unwrap().set_modified(when).unwrap();
+            PathBuf::from(snap.path)
+        };
+        let (a, b, c) = (displace("a", 300), displace("b", 200), displace("c", 100));
+        std::fs::write(&wad, "a").unwrap();
+        snapshot_wad(&wad, &dir, None).unwrap();
+
+        prune_snapshots(&dir, 2).unwrap();
+        assert_eq!(snapshots_newest_first(&dir).unwrap(), vec![a, c]);
+        assert!(!b.exists());
     }
 
     fn rec(sha: &str) -> DeployedWadRecord {
@@ -1260,8 +1376,87 @@ mod tests {
         assert!(!game.join("scripts/hook.asi").exists());
         assert!(!game.join("scripts/OnBoot/init.lua").exists());
         assert!(s.read().is_empty(), "the ledger is emptied");
-        // Nothing was hard-deleted: both are recoverable from the trash.
-        assert_eq!(std::fs::read_dir(&s.trash).unwrap().count(), 2);
+        assert!(!s.trash.exists(), "modkit's own copies are deleted, not trashed");
+    }
+
+    /// The disk-usage defect: every deploy moved every placed file to the trash and copied it in
+    /// again. A redeploy of the same build changes nothing on disk and trashes nothing, and the
+    /// foreign file displaced the first time still goes back on uninstall.
+    #[test]
+    fn redeploying_the_same_build_leaves_its_files_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, game) = (tmp.path().join("build"), tmp.path().join("game"));
+        std::fs::create_dir_all(game.join("data")).unwrap();
+        std::fs::write(game.join("data/source.wad"), "big WAD").unwrap();
+        std::fs::write(game.join("data/shell-patch.wad"), "theirs").unwrap();
+        let s = store(tmp.path());
+        let staged = [stage(&build, "data/shell-patch.wad", "ours", "A")];
+        let copies = [StreamCopy {
+            from: "data/source.wad".into(),
+            to: "data/copy.wad".into(),
+            bytes: 7,
+            sha256: loadprobe::sha256::sha256_hex(b"big WAD"),
+            shipment: "A".into(),
+        }];
+        install_placements(&s, &staged, &copies, &game, "scripts").unwrap();
+
+        // A rewritten file would get a new mtime; one left alone keeps this one.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let placed = [game.join("data/shell-patch.wad"), game.join("data/copy.wad")];
+        for p in &placed {
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+        }
+
+        for _ in 0..3 {
+            let out = install_placements(&s, &staged, &copies, &game, "scripts").unwrap();
+            assert_eq!(out.placed.len(), 2);
+            assert!(out.removed.is_empty() && out.backed_up.is_empty(), "{out:?}");
+        }
+        for p in &placed {
+            assert_eq!(std::fs::metadata(p).unwrap().modified().unwrap(), old, "{}", p.display());
+        }
+        assert!(!s.trash.exists(), "nothing was trashed");
+        assert_eq!(s.read().len(), 2, "each file is recorded once");
+
+        uninstall_placements(&s).unwrap();
+        assert_eq!(names_in(&game.join("data")), vec!["shell-patch.wad", "source.wad"]);
+        assert_eq!(std::fs::read_to_string(&placed[0]).unwrap(), "theirs");
+    }
+
+    /// A placed file the player edited is not "already placed", even when the build is unchanged:
+    /// the edit is set aside as `.bak` and the build's bytes go in.
+    #[test]
+    fn redeploying_over_an_edited_file_keeps_the_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, game) = (tmp.path().join("build"), tmp.path().join("game"));
+        std::fs::create_dir_all(&game).unwrap();
+        let s = store(tmp.path());
+        let staged = [stage(&build, "scripts/hook.ini", "default", "S")];
+        install_placements(&s, &staged, &[], &game, "scripts").unwrap();
+        std::fs::write(game.join("scripts/hook.ini"), "edited").unwrap();
+
+        install_placements(&s, &staged, &[], &game, "scripts").unwrap();
+        assert_eq!(std::fs::read_to_string(game.join("scripts/hook.ini")).unwrap(), "default");
+        assert_eq!(std::fs::read_to_string(game.join("scripts/hook.ini.bak")).unwrap(), "edited");
+    }
+
+    /// A removal that fails part way keeps the files staying in place in the ledger, so they can
+    /// still be uninstalled.
+    #[test]
+    fn a_failed_removal_keeps_the_unchanged_files_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, game) = (tmp.path().join("build"), tmp.path().join("game"));
+        std::fs::create_dir_all(game.join("scripts")).unwrap();
+        std::fs::write(game.join("scripts/drop.asi"), "theirs").unwrap();
+        let s = store(tmp.path());
+        let keep = stage(&build, "scripts/keep.asi", "keep", "A");
+        let first = [keep.clone(), stage(&build, "scripts/drop.asi", "drop", "B")];
+        install_placements(&s, &first, &[], &game, "scripts").unwrap();
+        std::fs::remove_file(game.join("scripts/drop.asi.bak")).unwrap();
+
+        install_placements(&s, &[keep], &[], &game, "scripts").unwrap_err();
+        let recorded: Vec<String> = s.read().into_iter().map(|f| f.relative).collect();
+        assert_eq!(recorded, vec!["scripts/keep.asi", "scripts/drop.asi"]);
     }
 
     /// Re-deploying a load order that dropped a Shipment must take that Shipment's plugin out,
