@@ -117,7 +117,8 @@ const holds = computed(() => {
     >
       <p v-if="usage">
         This permanently deletes {{ items(usage.items) }} ({{ size(usage.bytes) }}), including any
-        language files, plugins and Shipments you removed. You can't get them back afterwards.
+        language files, plugins and Shipments you removed, and files Modkit replaced. You can't get
+        them back afterwards.
       </p>
       <p class="mt-2">Your installed mods, patch backups and save backups are not touched.</p>
     </ConfirmDialog>
