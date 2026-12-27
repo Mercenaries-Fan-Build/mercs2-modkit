@@ -41,7 +41,8 @@ pub fn deployed_dir() -> Result<PathBuf, String> {
     stage("deployed")
 }
 
-/// Removed files are moved here (recoverable) instead of being hard-deleted.
+/// Removed and displaced files are moved here (recoverable) until the player empties it. The files
+/// a deploy placed are the exception: `deploy_wad` deletes those while they are unmodified.
 pub fn trash_dir() -> Result<PathBuf, String> {
     stage("trash")
 }
