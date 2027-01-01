@@ -1,6 +1,7 @@
 //! Taking a file out of the way without destroying it.
 //!
-//! Nothing modkit removes is hard-deleted by default. That policy was implemented
+//! What the player or another program put there is not hard-deleted by default. (Modkit's own
+//! unmodified placed copies are: see [`crate::commands::deploy_wad`].) That policy was implemented
 //! three times — in [`crate::commands::deploy`], [`crate::commands::deploy_wad`]
 //! and [`crate::commands::language`] — each with its own naming scheme and its own
 //! copy of the one part that is easy to get wrong: `rename` fails across volumes,
@@ -16,9 +17,13 @@
 //! * [`discard`] is timestamped. For a file removed once, by the user's choice,
 //!   whose bytes modkit has no reason to read — a 500 MB language WAD should not
 //!   be hashed on its way to the trash just to name it.
+//!
+//! Nothing leaves the trash on its own. The player empties it from Game Info ([`empty_trash`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
 
 use crate::commands::paths::trash_dir;
 
@@ -87,9 +92,129 @@ pub fn discard(src: &Path, into: Option<&Path>) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+/// What the trash holds.
+#[derive(Debug, Serialize)]
+pub struct TrashUsage {
+    pub dir: String,
+    /// Files and folders directly in the trash: one per removal.
+    pub items: usize,
+    pub bytes: u64,
+}
+
+/// What emptying the trash did.
+#[derive(Debug, Serialize)]
+pub struct EmptyTrashResult {
+    pub deleted: usize,
+    pub freed_bytes: u64,
+    /// `name: why` for each item that could not be deleted.
+    pub failed: Vec<String>,
+}
+
+fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::read_dir(dir)
+        .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect())
+        .map_err(|e| format!("Could not read {}: {e}", dir.display()))
+}
+
+/// The bytes `path` holds. A symlink is not followed: a trashed Wine build has many, and what one
+/// points at is not in the trash.
+fn size_of(path: &Path) -> Result<u64, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    entries(path)?.iter().map(|p| size_of(p)).sum()
+}
+
+fn usage(dir: &Path) -> Result<TrashUsage, String> {
+    let items = entries(dir)?;
+    Ok(TrashUsage {
+        dir: dir.to_string_lossy().to_string(),
+        items: items.len(),
+        bytes: items.iter().map(|p| size_of(p)).sum::<Result<u64, String>>()?,
+    })
+}
+
+/// Delete everything in `dir`. An item that cannot be deleted is reported and the rest still go.
+fn empty(dir: &Path) -> Result<EmptyTrashResult, String> {
+    let mut result = EmptyTrashResult { deleted: 0, freed_bytes: 0, failed: Vec::new() };
+    for path in entries(dir)? {
+        let deleted = size_of(&path).and_then(|bytes| {
+            // `is_dir` on the path would follow a symlink to a folder outside the trash.
+            let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            let removed = if is_dir {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            removed.map(|()| bytes).map_err(|e| e.to_string())
+        });
+        match deleted {
+            Ok(bytes) => {
+                result.deleted += 1;
+                result.freed_bytes += bytes;
+            }
+            Err(e) => result.failed.push(format!("{}: {e}", file_name(&path))),
+        }
+    }
+    Ok(result)
+}
+
+/// How much Modkit's trash holds.
+#[tauri::command(async)]
+pub fn trash_usage() -> Result<TrashUsage, String> {
+    usage(&trash_dir()?)
+}
+
+/// Permanently delete everything in Modkit's trash.
+#[tauri::command(async)]
+pub fn empty_trash() -> Result<EmptyTrashResult, String> {
+    empty(&trash_dir()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Emptying deletes files and folders alike, reports what it freed, and leaves the trash
+    /// directory itself usable.
+    #[test]
+    fn emptying_deletes_everything_and_reports_the_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        discard(&write(tmp.path(), "a.wad", b"12345"), Some(&bin)).unwrap();
+        let folder = tmp.path().join("shipment");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        write(&folder.join("sub"), "b.asi", b"123");
+        discard(&folder, Some(&bin)).unwrap();
+
+        let before = usage(&bin).unwrap();
+        assert_eq!((before.items, before.bytes), (2, 8));
+
+        let out = empty(&bin).unwrap();
+        assert_eq!((out.deleted, out.freed_bytes), (2, 8));
+        assert!(out.failed.is_empty(), "{out:?}");
+        let after = usage(&bin).unwrap();
+        assert_eq!((after.items, after.bytes), (0, 0));
+    }
+
+    /// A symlink in the trash is deleted, never what it points at.
+    #[cfg(unix)]
+    #[test]
+    fn emptying_never_follows_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bin, outside) = (tmp.path().join("bin"), tmp.path().join("outside"));
+        std::fs::create_dir_all(bin.join("wine")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let precious = write(&outside, "game.wad", b"precious");
+        std::os::unix::fs::symlink(&outside, bin.join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, bin.join("wine/link")).unwrap();
+
+        let out = empty(&bin).unwrap();
+        assert_eq!(out.deleted, 2, "{out:?}");
+        assert_eq!(std::fs::read(&precious).unwrap(), b"precious");
+    }
 
     fn write(dir: &Path, name: &str, body: &[u8]) -> PathBuf {
         let p = dir.join(name);
